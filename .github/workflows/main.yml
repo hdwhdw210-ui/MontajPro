@@ -1,4 +1,4 @@
-name: Build MontajPro v1
+name: Build MontajPro v2
 
 on:
   push:
@@ -20,11 +20,11 @@ jobs:
         with:
           gradle-version: '8.11.1'
 
-      - name: Create Clean MontajPro v1 Project
+      - name: Create MontajPro v2 Project
         run: |
-          mkdir -p montaj_v1/app/src/main/java/com/montajpro/app
+          mkdir -p montaj_v2/app/src/main/java/com/montajpro/app
 
-          cat << 'EOF' > montaj_v1/settings.gradle.kts
+          cat << 'EOF' > montaj_v2/settings.gradle.kts
           pluginManagement {
               repositories {
                   google()
@@ -43,7 +43,7 @@ jobs:
           include(":app")
           EOF
 
-          cat << 'EOF' > montaj_v1/build.gradle.kts
+          cat << 'EOF' > montaj_v2/build.gradle.kts
           plugins {
               id("com.android.application") version "8.9.1" apply false
               id("org.jetbrains.kotlin.android") version "2.1.20" apply false
@@ -51,14 +51,14 @@ jobs:
           }
           EOF
 
-          cat << 'EOF' > montaj_v1/gradle.properties
+          cat << 'EOF' > montaj_v2/gradle.properties
           org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
           android.useAndroidX=true
           kotlin.code.style=official
           android.nonTransitiveRClass=true
           EOF
 
-          cat << 'EOF' > montaj_v1/app/build.gradle.kts
+          cat << 'EOF' > montaj_v2/app/build.gradle.kts
           plugins {
               id("com.android.application")
               id("org.jetbrains.kotlin.android")
@@ -73,8 +73,8 @@ jobs:
                   applicationId = "com.montajpro.app"
                   minSdk = 24
                   targetSdk = 35
-                  versionCode = 1
-                  versionName = "1.0"
+                  versionCode = 2
+                  versionName = "2.0"
               }
 
               buildTypes {
@@ -104,6 +104,7 @@ jobs:
               implementation("androidx.activity:activity-compose:1.10.1")
               implementation("androidx.compose.ui:ui")
               implementation("androidx.compose.material3:material3")
+              implementation("androidx.compose.material:material-icons-extended")
 
               val media3Version = "1.8.0"
               implementation("androidx.media3:media3-exoplayer:$media3Version")
@@ -114,9 +115,10 @@ jobs:
           }
           EOF
 
-          cat << 'EOF' > montaj_v1/app/src/main/AndroidManifest.xml
+          cat << 'EOF' > montaj_v2/app/src/main/AndroidManifest.xml
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
               <application
                   android:allowBackup="true"
                   android:label="MontajPro"
@@ -133,13 +135,605 @@ jobs:
           </manifest>
           EOF
 
-          cat << 'EOF' > montaj_v1/app/src/main/java/com/montajpro/app/MainActivity.kt
+          cat << 'EOF' > montaj_v2/app/src/main/java/com/montajpro/app/EffectsEngine.kt
           @file:OptIn(androidx.media3.common.util.UnstableApi::class)
+
+          package com.montajpro.app
+
+          import android.content.Context
+          import android.graphics.Bitmap
+          import android.graphics.BlurMaskFilter
+          import android.graphics.Canvas
+          import android.graphics.Color
+          import android.graphics.LinearGradient
+          import android.graphics.Paint
+          import android.graphics.PorterDuff
+          import android.graphics.PorterDuffXfermode
+          import android.graphics.RectF
+          import android.graphics.Shader
+          import android.graphics.Typeface
+          import android.opengl.GLES20
+          import android.text.Layout
+          import android.text.StaticLayout
+          import android.text.TextPaint
+          import androidx.media3.common.OverlaySettings
+          import androidx.media3.common.VideoFrameProcessingException
+          import androidx.media3.common.util.GlProgram
+          import androidx.media3.common.util.GlUtil
+          import androidx.media3.common.util.Size
+          import androidx.media3.effect.BaseGlShaderProgram
+          import androidx.media3.effect.BitmapOverlay
+          import androidx.media3.effect.GlEffect
+          import androidx.media3.effect.GlShaderProgram
+          import androidx.media3.effect.StaticOverlaySettings
+
+          enum class MaskShape(val title: String, val code: Float) {
+              NONE("بدون", 0f),
+              CIRCLE("دائرة", 1f),
+              RECT("مستطيل", 2f),
+              LINEAR("خطي", 3f)
+          }
+
+          enum class CaptionStyle(val title: String) {
+              CAPCUT_YELLOW("أصفر كاب كات"),
+              WHITE_STROKE("أبيض بحد أسود"),
+              DARK_BOX("خلفية داكنة")
+          }
+
+          data class CaptionItem(
+              val id: Long,
+              val startMs: Long,
+              val endMs: Long,
+              val text: String
+          )
+
+          class LiveShaderState {
+              @Volatile var brightness: Float = 0f
+              @Volatile var contrast: Float = 1f
+              @Volatile var saturation: Float = 1f
+              @Volatile var warmth: Float = 0f
+
+              @Volatile var applyMask: Boolean = true
+              @Volatile var maskType: Float = 0f
+              @Volatile var maskSize: Float = 0.35f
+              @Volatile var maskFeather: Float = 0.04f
+              @Volatile var maskX: Float = 0.5f
+              @Volatile var maskY: Float = 0.5f
+              @Volatile var maskInvert: Boolean = false
+          }
+
+          class LiveColorAndMaskEffect(
+              private val state: LiveShaderState,
+              private val enableColor: Boolean = true,
+              private val enableMask: Boolean = true
+          ) : GlEffect {
+              override fun toGlShaderProgram(context: Context, useHdr: Boolean): GlShaderProgram {
+                  return ColorAndMaskShaderProgram(useHdr, state, enableColor, enableMask)
+              }
+          }
+
+          private class ColorAndMaskShaderProgram(
+              useHdr: Boolean,
+              private val state: LiveShaderState,
+              private val enableColor: Boolean,
+              private val enableMask: Boolean
+          ) : BaseGlShaderProgram(useHdr, 1) {
+
+              private val glProgram: GlProgram
+              private var width = 1280
+              private var height = 720
+
+              init {
+                  try {
+                      glProgram = GlProgram(VERTEX_SHADER, FRAGMENT_SHADER)
+                      glProgram.setBufferAttribute(
+                          "aFramePosition",
+                          GlUtil.getNormalizedCoordinateBounds(),
+                          GlUtil.HOMOGENEOUS_COORDINATE_VECTOR_SIZE
+                      )
+                      val identity = GlUtil.create4x4IdentityMatrix()
+                      glProgram.setFloatsUniform("uTransformationMatrix", identity)
+                      glProgram.setFloatsUniform("uTexTransformationMatrix", identity)
+                  } catch (e: Exception) {
+                      throw VideoFrameProcessingException(e)
+                  }
+              }
+
+              override fun configure(inputWidth: Int, inputHeight: Int): Size {
+                  width = inputWidth.coerceAtLeast(1)
+                  height = inputHeight.coerceAtLeast(1)
+                  return Size(width, height)
+              }
+
+              override fun drawFrame(inputTexId: Int, presentationTimeUs: Long) {
+                  try {
+                      glProgram.use()
+                      glProgram.setSamplerTexIdUniform("uTexSampler", inputTexId, 0)
+                      glProgram.setFloatUniform("uBrightness", if (enableColor) state.brightness else 0f)
+                      glProgram.setFloatUniform("uContrast", if (enableColor) state.contrast else 1f)
+                      glProgram.setFloatUniform("uSaturation", if (enableColor) state.saturation else 1f)
+                      glProgram.setFloatUniform("uWarmth", if (enableColor) state.warmth else 0f)
+
+                      val activeMask = if (enableMask && state.applyMask) state.maskType else 0f
+                      glProgram.setFloatUniform("uMaskType", activeMask)
+                      glProgram.setFloatUniform("uMaskSize", state.maskSize)
+                      glProgram.setFloatUniform("uMaskFeather", state.maskFeather)
+                      glProgram.setFloatUniform("uMaskX", state.maskX)
+                      glProgram.setFloatUniform("uMaskY", state.maskY)
+                      glProgram.setFloatUniform("uMaskInvert", if (state.maskInvert) 1f else 0f)
+                      glProgram.setFloatUniform("uAspect", width.toFloat() / height.toFloat())
+
+                      glProgram.bindAttributesAndUniforms()
+                      GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+                  } catch (e: Exception) {
+                      throw VideoFrameProcessingException(e, presentationTimeUs)
+                  }
+              }
+
+              override fun release() {
+                  super.release()
+                  try {
+                      glProgram.delete()
+                  } catch (e: GlUtil.GlException) {
+                      throw VideoFrameProcessingException(e)
+                  }
+              }
+
+              companion object {
+                  private const val VERTEX_SHADER = """
+                      attribute vec4 aFramePosition;
+                      uniform mat4 uTransformationMatrix;
+                      uniform mat4 uTexTransformationMatrix;
+                      varying vec2 vTexSamplingCoord;
+                      void main() {
+                        gl_Position = uTransformationMatrix * aFramePosition;
+                        vec4 coord = vec4(aFramePosition.xy * 0.5 + 0.5, 0.0, 1.0);
+                        vTexSamplingCoord = (uTexTransformationMatrix * coord).xy;
+                      }
+                  """
+
+                  private const val FRAGMENT_SHADER = """
+                      precision mediump float;
+                      uniform sampler2D uTexSampler;
+                      varying vec2 vTexSamplingCoord;
+                      uniform float uBrightness;
+                      uniform float uContrast;
+                      uniform float uSaturation;
+                      uniform float uWarmth;
+                      uniform float uMaskType;
+                      uniform float uMaskSize;
+                      uniform float uMaskFeather;
+                      uniform float uMaskX;
+                      uniform float uMaskY;
+                      uniform float uMaskInvert;
+                      uniform float uAspect;
+
+                      void main() {
+                        vec4 col = texture2D(uTexSampler, vTexSamplingCoord);
+                        col.rgb += uBrightness;
+                        col.rgb = (col.rgb - 0.5) * uContrast + 0.5;
+                        float luma = dot(col.rgb, vec3(0.2126, 0.7152, 0.0722));
+                        col.rgb = mix(vec3(luma), col.rgb, uSaturation);
+                        col.r += uWarmth * 0.14;
+                        col.b -= uWarmth * 0.14;
+                        col.rgb = clamp(col.rgb, 0.0, 1.0);
+
+                        float mask = 1.0;
+                        if (uMaskType > 0.5) {
+                          vec2 p = vTexSamplingCoord - vec2(uMaskX, 1.0 - uMaskY);
+                          vec2 pa = vec2(p.x * uAspect, p.y);
+                          float f = max(uMaskFeather, 0.004);
+                          if (uMaskType < 1.5) {
+                            float d = length(pa) - uMaskSize;
+                            mask = 1.0 - smoothstep(-f, f, d);
+                          } else if (uMaskType < 2.5) {
+                            vec2 q = abs(pa) - vec2(uMaskSize * 1.25, uMaskSize * 0.85);
+                            float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0);
+                            mask = 1.0 - smoothstep(-f, f, d);
+                          } else {
+                            float d = p.y;
+                            mask = 1.0 - smoothstep(-f, f, d);
+                          }
+                          if (uMaskInvert > 0.5) {
+                            mask = 1.0 - mask;
+                          }
+                        }
+                        gl_FragColor = vec4(col.rgb * mask, col.a * mask);
+                      }
+                  """
+              }
+          }
+
+          fun createMaskedImageBitmap(
+              source: Bitmap,
+              maskShape: MaskShape,
+              maskSize: Float,
+              maskFeather: Float,
+              maskX: Float,
+              maskY: Float,
+              maskInvert: Boolean
+          ): Bitmap {
+              val w = source.width.coerceAtLeast(2)
+              val h = source.height.coerceAtLeast(2)
+              if (maskShape == MaskShape.NONE) return source
+
+              val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+              val canvas = Canvas(out)
+              canvas.drawBitmap(source, 0f, 0f, null)
+
+              val maskBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+              val mCanvas = Canvas(maskBmp)
+              if (maskInvert) {
+                  mCanvas.drawColor(Color.WHITE)
+              }
+
+              val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  color = if (maskInvert) Color.TRANSPARENT else Color.WHITE
+                  if (maskInvert) xfermode = PorterDuffXfermode(PorterDuff.Mode.CLEAR)
+                  val blurPx = (maskFeather * minOf(w, h) * 0.8f).coerceAtLeast(0f)
+                  if (blurPx > 1f) maskFilter = BlurMaskFilter(blurPx, BlurMaskFilter.Blur.NORMAL)
+              }
+
+              val cx = maskX * w
+              val cy = maskY * h
+              val radius = maskSize * minOf(w, h)
+
+              when (maskShape) {
+                  MaskShape.CIRCLE -> mCanvas.drawCircle(cx, cy, radius, paint)
+                  MaskShape.RECT -> {
+                      val rw = radius * 1.25f
+                      val rh = radius * 0.85f
+                      mCanvas.drawRoundRect(RectF(cx - rw, cy - rh, cx + rw, cy + rh), 24f, 24f, paint)
+                  }
+                  MaskShape.LINEAR -> {
+                      val featherPx = (maskFeather * h).coerceAtLeast(4f)
+                      val lp = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                          shader = LinearGradient(
+                              0f, cy - featherPx,
+                              0f, cy + featherPx,
+                              if (maskInvert) Color.TRANSPARENT else Color.WHITE,
+                              if (maskInvert) Color.WHITE else Color.TRANSPARENT,
+                              Shader.TileMode.CLAMP
+                          )
+                      }
+                      mCanvas.drawRect(0f, 0f, w.toFloat(), h.toFloat(), lp)
+                  }
+                  MaskShape.NONE -> {}
+              }
+
+              val dstIn = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                  xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
+              }
+              canvas.drawBitmap(maskBmp, 0f, 0f, dstIn)
+              maskBmp.recycle()
+              return out
+          }
+
+          class LiveImageOverlay(
+              private val getBitmapProvider: () -> Bitmap?,
+              private val getPosScaleAlpha: () -> Quadruple<Float, Float, Float, Float>
+          ) : BitmapOverlay() {
+              private val emptyBmp = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
+
+              override fun getBitmap(presentationTimeUs: Long): Bitmap {
+                  return getBitmapProvider() ?: emptyBmp
+              }
+
+              override fun getOverlaySettings(presentationTimeUs: Long): OverlaySettings {
+                  val bmp = getBitmapProvider()
+                  if (bmp == null) {
+                      return StaticOverlaySettings.Builder().setAlphaScale(0f).build()
+                  }
+                  val (x, y, scale, alpha) = getPosScaleAlpha()
+                  return StaticOverlaySettings.Builder()
+                      .setBackgroundFrameAnchor(x * 2f - 1f, 1f - y * 2f)
+                      .setOverlayFrameAnchor(0f, 0f)
+                      .setScale(scale, scale)
+                      .setAlphaScale(alpha)
+                      .build()
+              }
+          }
+
+          class LiveCaptionOverlay(
+              private val getCaptions: () -> List<CaptionItem>,
+              private val getStyle: () -> CaptionStyle,
+              private val getFontSize: () -> Float,
+              private val getYPos: () -> Float
+          ) : BitmapOverlay() {
+              private val emptyBmp = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
+              private var cachedKey: String = ""
+              private var cachedBitmap: Bitmap = emptyBmp
+
+              override fun getBitmap(presentationTimeUs: Long): Bitmap {
+                  val posMs = presentationTimeUs / 1000L
+                  val active = getCaptions().firstOrNull { posMs in it.startMs..it.endMs }
+                      ?: return emptyBmp
+
+                  val style = getStyle()
+                  val size = getFontSize()
+                  val key = "${active.id}|${active.text}|${style.name}|$size"
+                  if (key == cachedKey) return cachedBitmap
+
+                  cachedKey = key
+                  cachedBitmap = renderCaptionBitmap(active.text, style, size)
+                  return cachedBitmap
+              }
+
+              override fun getOverlaySettings(presentationTimeUs: Long): OverlaySettings {
+                  val posMs = presentationTimeUs / 1000L
+                  val active = getCaptions().firstOrNull { posMs in it.startMs..it.endMs }
+                  if (active == null) {
+                      return StaticOverlaySettings.Builder().setAlphaScale(0f).build()
+                  }
+                  val yNorm = 1f - getYPos() * 2f
+                  return StaticOverlaySettings.Builder()
+                      .setBackgroundFrameAnchor(0f, yNorm)
+                      .setOverlayFrameAnchor(0f, 0f)
+                      .setScale(0.92f, 0.92f)
+                      .build()
+              }
+
+              private fun renderCaptionBitmap(text: String, style: CaptionStyle, fontSizeSp: Float): Bitmap {
+                  val maxWidth = 980
+                  val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+                      textSize = fontSizeSp * 2.2f
+                      typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                      color = when (style) {
+                          CaptionStyle.CAPCUT_YELLOW -> Color.parseColor("#FFD600")
+                          CaptionStyle.WHITE_STROKE -> Color.WHITE
+                          CaptionStyle.DARK_BOX -> Color.WHITE
+                      }
+                  }
+
+                  val layout = StaticLayout.Builder.obtain(text, 0, text.length, textPaint, maxWidth)
+                      .setAlignment(Layout.Alignment.ALIGN_CENTER)
+                      .setLineSpacing(6f, 1.05f)
+                      .build()
+
+                  val padX = 36
+                  val padY = 22
+                  val bmpW = (layout.width + padX * 2).coerceAtLeast(64)
+                  val bmpH = (layout.height + padY * 2).coerceAtLeast(48)
+                  val bmp = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888)
+                  val canvas = Canvas(bmp)
+
+                  if (style == CaptionStyle.DARK_BOX) {
+                      val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                          color = Color.argb(190, 15, 17, 23)
+                      }
+                      canvas.drawRoundRect(RectF(0f, 0f, bmpW.toFloat(), bmpH.toFloat()), 22f, 22f, bgPaint)
+                  }
+
+                  canvas.save()
+                  canvas.translate(padX.toFloat(), padY.toFloat())
+
+                  if (style != CaptionStyle.DARK_BOX) {
+                      val strokePaint = TextPaint(textPaint).apply {
+                          this.style = Paint.Style.STROKE
+                          strokeWidth = 10f
+                          color = Color.BLACK
+                      }
+                      val strokeLayout = StaticLayout.Builder.obtain(text, 0, text.length, strokePaint, maxWidth)
+                          .setAlignment(Layout.Alignment.ALIGN_CENTER)
+                          .setLineSpacing(6f, 1.05f)
+                          .build()
+                      strokeLayout.draw(canvas)
+                  }
+
+                  layout.draw(canvas)
+                  canvas.restore()
+                  return bmp
+              }
+          }
+
+          data class Quadruple<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
+          EOF
+
+          cat << 'EOF' > montaj_v2/app/src/main/java/com/montajpro/app/CaptionsHelper.kt
+          @file:OptIn(androidx.media3.common.util.UnstableApi::class)
+
+          package com.montajpro.app
+
+          import android.content.Context
+          import android.net.Uri
+          import android.os.Handler
+          import android.os.Looper
+          import androidx.media3.common.MediaItem
+          import androidx.media3.transformer.Composition
+          import androidx.media3.transformer.EditedMediaItem
+          import androidx.media3.transformer.ExportException
+          import androidx.media3.transformer.ExportResult
+          import androidx.media3.transformer.Transformer
+          import org.json.JSONObject
+          import java.io.BufferedReader
+          import java.io.DataOutputStream
+          import java.io.File
+          import java.io.FileInputStream
+          import java.io.InputStreamReader
+          import java.net.HttpURLConnection
+          import java.net.URL
+          import java.util.concurrent.CountDownLatch
+          import java.util.concurrent.TimeUnit
+
+          fun parseSrtOrVtt(raw: String): List<CaptionItem> {
+              val lines = raw.replace("\r\n", "\n").split("\n")
+              val result = mutableListOf<CaptionItem>()
+              var i = 0
+              var idCounter = 1L
+
+              while (i < lines.size) {
+                  val line = lines[i].trim()
+                  if (line.contains("-->")) {
+                      val parts = line.split("-->")
+                      if (parts.size >= 2) {
+                          val startMs = parseTimestampMs(parts[0].trim())
+                          val endMs = parseTimestampMs(parts[1].trim().split(" ")[0])
+                          val textBuf = StringBuilder()
+                          i++
+                          while (i < lines.size && lines[i].trim().isNotEmpty()) {
+                              if (textBuf.isNotEmpty()) textBuf.append(" ")
+                              textBuf.append(lines[i].trim())
+                              i++
+                          }
+                          val captionText = textBuf.toString().replace(Regex("<[^>]*>"), "").trim()
+                          if (captionText.isNotEmpty() && endMs > startMs) {
+                              result.add(CaptionItem(idCounter++, startMs, endMs, captionText))
+                          }
+                      }
+                  }
+                  i++
+              }
+              return result
+          }
+
+          private fun parseTimestampMs(ts: String): Long {
+              val clean = ts.replace(",", ".")
+              val parts = clean.split(":")
+              return try {
+                  when (parts.size) {
+                      3 -> {
+                          val h = parts[0].toLong()
+                          val m = parts[1].toLong()
+                          val s = (parts[2].toDouble() * 1000.0).toLong()
+                          h * 3600_000L + m * 60_000L + s
+                      }
+                      2 -> {
+                          val m = parts[0].toLong()
+                          val s = (parts[1].toDouble() * 1000.0).toLong()
+                          m * 60_000L + s
+                      }
+                      else -> 0L
+                  }
+              } catch (_: Exception) {
+                  0L
+              }
+          }
+
+          fun transcribeWithWhisperApi(
+              context: Context,
+              videoUri: Uri,
+              apiKey: String,
+              useGroq: Boolean,
+              onStatus: (String) -> Unit
+          ): Result<List<CaptionItem>> {
+              return try {
+                  onStatus("1/2: استخراج الصوت من الفيديو...")
+                  val audioFile = File(context.cacheDir, "whisper_audio_${System.currentTimeMillis()}.mp4")
+                  val latch = CountDownLatch(1)
+                  var extractErr: String? = null
+
+                  Handler(Looper.getMainLooper()).post {
+                      val transformer = Transformer.Builder(context)
+                          .addListener(object : Transformer.Listener {
+                              override fun onCompleted(composition: Composition, exportResult: ExportResult) {
+                                  latch.countDown()
+                              }
+
+                              override fun onError(
+                                  composition: Composition,
+                                  exportResult: ExportResult,
+                                  exportException: ExportException
+                              ) {
+                                  extractErr = exportException.message
+                                  latch.countDown()
+                              }
+                          })
+                          .build()
+
+                      val edited = EditedMediaItem.Builder(MediaItem.fromUri(videoUri))
+                          .setRemoveVideo(true)
+                          .build()
+                      transformer.start(edited, audioFile.absolutePath)
+                  }
+
+                  val finished = latch.await(120, TimeUnit.SECONDS)
+                  if (!finished || extractErr != null || !audioFile.exists()) {
+                      return Result.failure(Exception(extractErr ?: "فشل استخراج الصوت"))
+                  }
+
+                  onStatus("2/2: تحويل الصوت إلى نص عربي متزامن...")
+                  val endpoint = if (useGroq) {
+                      "https://api.groq.com/openai/v1/audio/transcriptions"
+                  } else {
+                      "https://api.openai.com/v1/audio/transcriptions"
+                  }
+                  val modelName = if (useGroq) "whisper-large-v3-turbo" else "whisper-1"
+
+                  val boundary = "----MontajProBoundary${System.currentTimeMillis()}"
+                  val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                      requestMethod = "POST"
+                      doOutput = true
+                      connectTimeout = 30_000
+                      readTimeout = 90_000
+                      setRequestProperty("Authorization", "Bearer ${apiKey.trim()}")
+                      setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
+                  }
+
+                  DataOutputStream(conn.outputStream).use { out ->
+                      fun writeField(name: String, value: String) {
+                          out.writeBytes("--$boundary\r\n")
+                          out.writeBytes("Content-Disposition: form-data; name=\"$name\"\r\n\r\n")
+                          out.writeBytes("$value\r\n")
+                      }
+
+                      writeField("model", modelName)
+                      writeField("language", "ar")
+                      writeField("response_format", "verbose_json")
+
+                      out.writeBytes("--$boundary\r\n")
+                      out.writeBytes("Content-Disposition: form-data; name=\"file\"; filename=\"audio.mp4\"\r\n")
+                      out.writeBytes("Content-Type: audio/mp4\r\n\r\n")
+                      FileInputStream(audioFile).use { fis -> fis.copyTo(out) }
+                      out.writeBytes("\r\n--$boundary--\r\n")
+                  }
+
+                  audioFile.delete()
+                  val code = conn.responseCode
+                  val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+                  val body = BufferedReader(InputStreamReader(stream)).use { it.readText() }
+                  if (code !in 200..299) {
+                      return Result.failure(Exception("خطأ API ($code): $body"))
+                  }
+
+                  val json = JSONObject(body)
+                  val segments = json.optJSONArray("segments")
+                  val items = mutableListOf<CaptionItem>()
+                  if (segments != null) {
+                      for (idx in 0 until segments.length()) {
+                          val seg = segments.getJSONObject(idx)
+                          val startMs = (seg.optDouble("start", 0.0) * 1000.0).toLong()
+                          val endMs = (seg.optDouble("end", 0.0) * 1000.0).toLong()
+                          val text = seg.optString("text", "").trim()
+                          if (text.isNotEmpty() && endMs > startMs) {
+                              items.add(CaptionItem(idx + 1L, startMs, endMs, text))
+                          }
+                      }
+                  } else {
+                      val fullText = json.optString("text", "").trim()
+                      if (fullText.isNotEmpty()) {
+                          items.add(CaptionItem(1L, 0L, 5000L, fullText))
+                      }
+                  }
+                  Result.success(items)
+              } catch (e: Exception) {
+                  Result.failure(e)
+              }
+          }
+          EOF
+
+          cat << 'EOF' > montaj_v2/app/src/main/java/com/montajpro/app/MainActivity.kt
+          @file:OptIn(
+              androidx.media3.common.util.UnstableApi::class,
+              androidx.media3.common.ExperimentalApi::class,
+              androidx.compose.material3.ExperimentalMaterial3Api::class
+          )
 
           package com.montajpro.app
 
           import android.content.ContentValues
           import android.content.Context
+          import android.graphics.Bitmap
+          import android.graphics.BitmapFactory
           import android.net.Uri
           import android.os.Build
           import android.os.Bundle
@@ -153,266 +747,979 @@ jobs:
           import androidx.activity.result.PickVisualMediaRequest
           import androidx.activity.result.contract.ActivityResultContracts
           import androidx.compose.foundation.background
+          import androidx.compose.foundation.border
+          import androidx.compose.foundation.clickable
           import androidx.compose.foundation.horizontalScroll
           import androidx.compose.foundation.layout.*
           import androidx.compose.foundation.rememberScrollState
+          import androidx.compose.foundation.shape.CircleShape
           import androidx.compose.foundation.shape.RoundedCornerShape
+          import androidx.compose.foundation.verticalScroll
+          import androidx.compose.material.icons.Icons
+          import androidx.compose.material.icons.filled.*
           import androidx.compose.material3.*
           import androidx.compose.runtime.*
           import androidx.compose.ui.Alignment
           import androidx.compose.ui.Modifier
+          import androidx.compose.ui.draw.clip
           import androidx.compose.ui.graphics.Color
+          import androidx.compose.ui.graphics.vector.ImageVector
           import androidx.compose.ui.platform.LocalContext
+          import androidx.compose.ui.platform.LocalLayoutDirection
           import androidx.compose.ui.text.font.FontWeight
+          import androidx.compose.ui.text.style.TextOverflow
+          import androidx.compose.ui.unit.LayoutDirection
           import androidx.compose.ui.unit.dp
           import androidx.compose.ui.unit.sp
           import androidx.compose.ui.viewinterop.AndroidView
+          import androidx.media3.common.C
           import androidx.media3.common.Effect
           import androidx.media3.common.MediaItem
-          import androidx.media3.effect.Contrast
-          import androidx.media3.effect.HslAdjustment
-          import androidx.media3.effect.RgbAdjustment
+          import androidx.media3.common.OverlaySettings
+          import androidx.media3.common.Player
+          import androidx.media3.common.VideoCompositorSettings
+          import androidx.media3.common.util.Size
+          import androidx.media3.effect.OverlayEffect
+          import androidx.media3.effect.Presentation
+          import androidx.media3.effect.StaticOverlaySettings
+          import androidx.media3.effect.TextureOverlay
           import androidx.media3.exoplayer.ExoPlayer
           import androidx.media3.transformer.Composition
+          import androidx.media3.transformer.CompositionPlayer
           import androidx.media3.transformer.EditedMediaItem
+          import androidx.media3.transformer.EditedMediaItemSequence
           import androidx.media3.transformer.Effects
           import androidx.media3.transformer.ExportException
           import androidx.media3.transformer.ExportResult
           import androidx.media3.transformer.ProgressHolder
           import androidx.media3.transformer.Transformer
           import androidx.media3.ui.PlayerView
+          import com.google.common.collect.ImmutableList
+          import kotlinx.coroutines.delay
           import java.io.File
           import java.util.concurrent.Executors
 
+          enum class EditorTab(val title: String, val icon: ImageVector) {
+              TRIM("قص", Icons.Default.ContentCut),
+              COLOR("فلتر 4K", Icons.Default.Palette),
+              OVERLAY("تراكب", Icons.Default.Layers),
+              MASK("قناع", Icons.Default.CropFree),
+              CAPTIONS("ترجمة", Icons.Default.Subtitles)
+          }
+
+          enum class ExportRes(val label: String, val shortSide: Int?) {
+              ORIGINAL("أصلي", null),
+              FHD("1080p", 1080),
+              UHD_4K("4K", 2160)
+          }
+
+          class LiveCompositorState {
+              @Volatile var scale: Float = 0.35f
+              @Volatile var posX: Float = 0.72f
+              @Volatile var posY: Float = 0.28f
+              @Volatile var alpha: Float = 1f
+          }
+
+          class MontajProApp : ComponentActivity()
           class MainActivity : ComponentActivity() {
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
                   setContent {
-                      MaterialTheme(colorScheme = darkColorScheme()) {
-                          MontajProHome()
+                      CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                          MaterialTheme(
+                              colorScheme = darkColorScheme(
+                                  primary = Color(0xFF00D2FF),
+                                  background = Color(0xFF0B0D12),
+                                  surface = Color(0xFF141821)
+                              )
+                          ) {
+                              CapCutEditorScreen()
+                          }
                       }
                   }
               }
           }
 
           @Composable
-          fun MontajProHome() {
+          fun CapCutEditorScreen() {
               val context = LocalContext.current
-              var selectedUri by remember { mutableStateOf<Uri?>(null) }
-              var selectedFilterIndex by remember { mutableIntStateOf(0) }
+              var videoUri by remember { mutableStateOf<Uri?>(null) }
+              var overlayVideoUri by remember { mutableStateOf<Uri?>(null) }
+              var overlayImageBitmap by remember { mutableStateOf<Bitmap?>(null) }
+
+              var activeTab by remember { mutableStateOf(EditorTab.COLOR) }
+              var exportRes by remember { mutableStateOf(ExportRes.UHD_4K) }
+
+              var durationMs by remember { mutableLongStateOf(0L) }
+              var currentPosMs by remember { mutableLongStateOf(0L) }
+              var isPlaying by remember { mutableStateOf(false) }
+
+              var trimStartMs by remember { mutableLongStateOf(0L) }
+              var trimEndMs by remember { mutableLongStateOf(0L) }
+
+              // Color states
+              var selectedPreset by remember { mutableIntStateOf(0) }
+              var brightness by remember { mutableFloatStateOf(0f) }
+              var contrast by remember { mutableFloatStateOf(1f) }
+              var saturation by remember { mutableFloatStateOf(1f) }
+              var warmth by remember { mutableFloatStateOf(0f) }
+
+              // Overlay states
+              var overlayX by remember { mutableFloatStateOf(0.72f) }
+              var overlayY by remember { mutableFloatStateOf(0.28f) }
+              var overlayScale by remember { mutableFloatStateOf(0.35f) }
+              var overlayAlpha by remember { mutableFloatStateOf(1f) }
+
+              // Mask states
+              var maskShape by remember { mutableStateOf(MaskShape.NONE) }
+              var maskSize by remember { mutableFloatStateOf(0.35f) }
+              var maskFeather by remember { mutableFloatStateOf(0.05f) }
+              var maskX by remember { mutableFloatStateOf(0.5f) }
+              var maskY by remember { mutableFloatStateOf(0.5f) }
+              var maskInvert by remember { mutableStateOf(false) }
+
+              // Captions states
+              val captions = remember { mutableStateListOf<CaptionItem>() }
+              var captionStyle by remember { mutableStateOf(CaptionStyle.CAPCUT_YELLOW) }
+              var captionFontSize by remember { mutableFloatStateOf(24f) }
+              var captionY by remember { mutableFloatStateOf(0.84f) }
+              var manualCapText by remember { mutableStateOf("") }
+              var whisperApiKey by remember { mutableStateOf("") }
+              var useGroq by remember { mutableStateOf(true) }
+              var isTranscribing by remember { mutableStateOf(false) }
+
+              // Export states
               var isExporting by remember { mutableStateOf(false) }
               var exportProgress by remember { mutableFloatStateOf(0f) }
-              var statusText by remember { mutableStateOf("اختر فيديو من المعرض للبدء") }
+              var statusText by remember { mutableStateOf("اختر فيديو من المعرض لبدء المونتاج") }
 
-              val filters = listOf(
-                  "أصلي",
-                  "سينمائي دافئ",
-                  "تباين عالٍ",
-                  "أبيض وأسود",
-                  "ليلي بارد"
-              )
+              val baseShaderState = remember { LiveShaderState() }
+              val overlayMaskState = remember { LiveShaderState() }
+              val compositorState = remember { LiveCompositorState() }
 
-              val exoPlayer = remember(context) {
-                  ExoPlayer.Builder(context).build()
-              }
+              // Keep live shader states synced on every Compose update (60fps GPU uniforms)
+              baseShaderState.brightness = brightness
+              baseShaderState.contrast = contrast
+              baseShaderState.saturation = saturation
+              baseShaderState.warmth = warmth
+              baseShaderState.applyMask = (overlayVideoUri == null && overlayImageBitmap == null)
+              baseShaderState.maskType = maskShape.code
+              baseShaderState.maskSize = maskSize
+              baseShaderState.maskFeather = maskFeather
+              baseShaderState.maskX = maskX
+              baseShaderState.maskY = maskY
+              baseShaderState.maskInvert = maskInvert
 
-              DisposableEffect(exoPlayer) {
-                  onDispose { exoPlayer.release() }
-              }
+              overlayMaskState.applyMask = (overlayVideoUri != null)
+              overlayMaskState.maskType = maskShape.code
+              overlayMaskState.maskSize = maskSize
+              overlayMaskState.maskFeather = maskFeather
+              overlayMaskState.maskX = maskX
+              overlayMaskState.maskY = maskY
+              overlayMaskState.maskInvert = maskInvert
 
-              LaunchedEffect(selectedUri) {
-                  selectedUri?.let { uri ->
-                      exoPlayer.setMediaItem(MediaItem.fromUri(uri))
-                      exoPlayer.prepare()
-                      exoPlayer.playWhenReady = true
+              compositorState.scale = overlayScale
+              compositorState.posX = overlayX
+              compositorState.posY = overlayY
+              compositorState.alpha = overlayAlpha
+
+              val maskedImageBitmap by remember(overlayImageBitmap, maskShape, maskSize, maskFeather, maskX, maskY, maskInvert) {
+                  derivedStateOf {
+                      overlayImageBitmap?.let { bmp ->
+                          createMaskedImageBitmap(bmp, maskShape, maskSize, maskFeather, maskX, maskY, maskInvert)
+                      }
                   }
               }
 
-              val pickerLauncher = rememberLauncherForActivityResult(
-                  contract = ActivityResultContracts.PickVisualMedia()
-              ) { uri ->
+              val imageOverlayEffect = remember {
+                  LiveImageOverlay(
+                      getBitmapProvider = { maskedImageBitmap },
+                      getPosScaleAlpha = { Quadruple(overlayX, overlayY, overlayScale, overlayAlpha) }
+                  )
+              }
+
+              val captionOverlayEffect = remember {
+                  LiveCaptionOverlay(
+                      getCaptions = { captions.toList() },
+                      getStyle = { captionStyle },
+                      getFontSize = { captionFontSize },
+                      getYPos = { captionY }
+                  )
+              }
+
+              val overlayEffectsPack = remember {
+                  val list = ImmutableList.builder<TextureOverlay>()
+                      .add(imageOverlayEffect)
+                      .add(captionOverlayEffect)
+                      .build()
+                  OverlayEffect(list)
+              }
+
+              // Players
+              val exoPlayer = remember(context) { ExoPlayer.Builder(context).build() }
+              var compPlayer by remember { mutableStateOf<CompositionPlayer?>(null) }
+
+              fun activePlayer(): Player = if (overlayVideoUri != null && compPlayer != null) compPlayer!! else exoPlayer
+
+              DisposableEffect(Unit) {
+                  onDispose {
+                      exoPlayer.release()
+                      compPlayer?.release()
+                  }
+              }
+
+              // Helper to build Composition for PiP video mode
+              fun buildPipComposition(
+                  baseUri: Uri,
+                  pipUri: Uri,
+                  includeResolution: ExportRes? = null
+              ): Composition {
+                  val baseBuilder = MediaItem.Builder().setUri(baseUri)
+                  if (trimEndMs > trimStartMs + 250L) {
+                      baseBuilder.setClippingConfiguration(
+                          MediaItem.ClippingConfiguration.Builder()
+                              .setStartPositionMs(trimStartMs)
+                              .setEndPositionMs(trimEndMs)
+                              .build()
+                      )
+                  }
+                  val baseEdited = EditedMediaItem.Builder(baseBuilder.build())
+                      .setEffects(Effects(emptyList(), listOf(LiveColorAndMaskEffect(baseShaderState, enableColor = true, enableMask = false))))
+                      .build()
+                  val seq1 = EditedMediaItemSequence.Builder().addItem(baseEdited).build()
+
+                  val pipEdited = EditedMediaItem.Builder(MediaItem.fromUri(pipUri))
+                      .setRemoveAudio(true)
+                      .setEffects(Effects(emptyList(), listOf(LiveColorAndMaskEffect(overlayMaskState, enableColor = false, enableMask = true))))
+                      .build()
+                  val seq2 = EditedMediaItemSequence.Builder().addItem(pipEdited).build()
+
+                  val compositor = object : VideoCompositorSettings {
+                      override fun getOutputSize(inputSizes: List<Size>): Size {
+                          return inputSizes.firstOrNull() ?: Size(1920, 1080)
+                      }
+
+                      override fun getOverlaySettings(inputId: Int, presentationTimeUs: Long): OverlaySettings {
+                          return if (inputId == 1) {
+                              StaticOverlaySettings.Builder()
+                                  .setScale(compositorState.scale, compositorState.scale)
+                                  .setBackgroundFrameAnchor(compositorState.posX * 2f - 1f, 1f - compositorState.posY * 2f)
+                                  .setOverlayFrameAnchor(0f, 0f)
+                                  .setAlphaScale(compositorState.alpha)
+                                  .build()
+                          } else {
+                              StaticOverlaySettings.Builder().build()
+                          }
+                      }
+                  }
+
+                  val globalEffects = mutableListOf<Effect>(overlayEffectsPack)
+                  includeResolution?.shortSide?.let { side ->
+                      globalEffects.add(Presentation.createForShortSide(side))
+                  }
+
+                  return Composition.Builder(listOf(seq1, seq2))
+                      .setVideoCompositorSettings(compositor)
+                      .setEffects(Effects(emptyList(), globalEffects))
+                      .build()
+              }
+
+              // Reload player when videoUri, overlayVideoUri, or trim range changes
+              LaunchedEffect(videoUri, overlayVideoUri, trimStartMs, trimEndMs) {
+                  val base = videoUri ?: return@LaunchedEffect
+                  val pip = overlayVideoUri
+                  if (pip == null) {
+                      compPlayer?.pause()
+                      val itemBuilder = MediaItem.Builder().setUri(base)
+                      if (trimEndMs > trimStartMs + 250L && durationMs > 0L && (trimStartMs > 0L || trimEndMs < durationMs)) {
+                          itemBuilder.setClippingConfiguration(
+                              MediaItem.ClippingConfiguration.Builder()
+                                  .setStartPositionMs(trimStartMs)
+                                  .setEndPositionMs(trimEndMs)
+                                  .build()
+                          )
+                      }
+                      exoPlayer.setVideoEffects(
+                          listOf(
+                              LiveColorAndMaskEffect(baseShaderState, enableColor = true, enableMask = true),
+                              overlayEffectsPack
+                          )
+                      )
+                      exoPlayer.setMediaItem(itemBuilder.build())
+                      exoPlayer.repeatMode = Player.REPEAT_MODE_ALL
+                      exoPlayer.prepare()
+                      exoPlayer.playWhenReady = true
+                  } else {
+                      exoPlayer.pause()
+                      if (compPlayer == null) {
+                          compPlayer = CompositionPlayer.Builder(context).build()
+                      }
+                      val cp = compPlayer!!
+                      cp.setComposition(buildPipComposition(base, pip, null))
+                      cp.repeatMode = Player.REPEAT_MODE_ALL
+                      cp.prepare()
+                      cp.playWhenReady = true
+                  }
+              }
+
+              // Poll playback position & duration
+              LaunchedEffect(videoUri, overlayVideoUri) {
+                  while (true) {
+                      val p = activePlayer()
+                      isPlaying = p.isPlaying
+                      currentPosMs = p.currentPosition.coerceAtLeast(0L)
+                      if (overlayVideoUri == null && durationMs == 0L && p.duration > 0 && p.duration != C.TIME_UNSET) {
+                          durationMs = p.duration
+                          trimStartMs = 0L
+                          trimEndMs = p.duration
+                      }
+                      delay(120)
+                  }
+              }
+
+              // Pickers
+              val baseVideoPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
                   if (uri != null) {
-                      selectedUri = uri
-                      statusText = "الفيديو جاهز! اختر فلتراً ثم اضغط تصدير"
+                      durationMs = 0L
+                      trimStartMs = 0L
+                      trimEndMs = 0L
+                      videoUri = uri
+                      statusText = "تم تحميل الفيديو! عدّل أو أضف تراكب وقناع وترجمة"
+                  }
+              }
+
+              val pipVideoPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+                  if (uri != null) {
+                      overlayImageBitmap = null
+                      overlayVideoUri = uri
+                      statusText = "تمت إضافة فيديو تراكب (PiP)"
+                  }
+              }
+
+              val overlayImgPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+                  if (uri != null) {
+                      overlayVideoUri = null
+                      context.contentResolver.openInputStream(uri)?.use { stream ->
+                          val raw = BitmapFactory.decodeStream(stream)
+                          if (raw != null) {
+                              val maxSide = 900
+                              val ratio = minOf(maxSide.toFloat() / raw.width, maxSide.toFloat() / raw.height, 1f)
+                              overlayImageBitmap = if (ratio < 1f) {
+                                  Bitmap.createScaledBitmap(raw, (raw.width * ratio).toInt(), (raw.height * ratio).toInt(), true)
+                              } else raw
+                              statusText = "تمت إضافة صورة تراكب"
+                          }
+                      }
+                  }
+              }
+
+              val srtPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+                  if (uri != null) {
+                      val text = context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() } ?: ""
+                      val parsed = parseSrtOrVtt(text)
+                      captions.clear()
+                      captions.addAll(parsed)
+                      statusText = "تم استيراد ${parsed.size} سطر ترجمة بنجاح"
                   }
               }
 
               Column(
                   modifier = Modifier
                       .fillMaxSize()
-                      .background(Color(0xFF0F1117))
-                      .padding(16.dp),
-                  verticalArrangement = Arrangement.spacedBy(14.dp)
+                      .background(Color(0xFF0B0D12))
+                      .statusBarsPadding()
+                      .navigationBarsPadding()
               ) {
-                  Text(
-                      text = "MontajPro v1",
-                      color = Color.White,
-                      fontSize = 22.sp,
-                      fontWeight = FontWeight.Bold
-                  )
+                  // 1. Top CapCut Bar
+                  Row(
+                      modifier = Modifier
+                          .fillMaxWidth()
+                          .background(Color(0xFF141821))
+                          .padding(horizontal = 12.dp, vertical = 8.dp),
+                      verticalAlignment = Alignment.CenterVertically,
+                      horizontalArrangement = Arrangement.SpaceBetween
+                  ) {
+                      Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                          Text("MontajPro", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                          Surface(
+                              color = Color(0xFF1F2633),
+                              shape = RoundedCornerShape(8.dp),
+                              modifier = Modifier.clickable {
+                                  val vals = ExportRes.entries
+                                  exportRes = vals[(exportRes.ordinal + 1) % vals.size]
+                              }
+                          ) {
+                              Text(
+                                  text = exportRes.label,
+                                  color = Color(0xFF00D2FF),
+                                  fontSize = 12.sp,
+                                  fontWeight = FontWeight.Bold,
+                                  modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                              )
+                          }
+                      }
 
+                      Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                          OutlinedButton(
+                              onClick = {
+                                  baseVideoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly))
+                              },
+                              enabled = !isExporting,
+                              contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                          ) {
+                              Icon(Icons.Default.VideoLibrary, contentDescription = null, modifier = Modifier.size(16.dp))
+                              Spacer(Modifier.width(4.dp))
+                              Text("فيديو", fontSize = 12.sp)
+                          }
+
+                          Button(
+                              onClick = {
+                                  val base = videoUri ?: return@Button
+                                  isExporting = true
+                                  exportProgress = 0f
+                                  statusText = "جارٍ تصدير الفيديو بدقة ${exportRes.label}..."
+
+                                  val outFile = File(context.cacheDir, "montaj_export_${System.currentTimeMillis()}.mp4")
+                                  val mainHandler = Handler(Looper.getMainLooper())
+                                  val progressHolder = ProgressHolder()
+                                  var transformerRef: Transformer? = null
+
+                                  val progressRunnable = object : Runnable {
+                                      override fun run() {
+                                          val t = transformerRef ?: return
+                                          val state = t.getProgress(progressHolder)
+                                          if (state == Transformer.PROGRESS_STATE_AVAILABLE) {
+                                              exportProgress = progressHolder.progress / 100f
+                                              statusText = "جارٍ التصدير (${exportRes.label}): ${progressHolder.progress}%"
+                                          }
+                                          if (isExporting) mainHandler.postDelayed(this, 250)
+                                      }
+                                  }
+
+                                  val transformer = Transformer.Builder(context)
+                                      .addListener(object : Transformer.Listener {
+                                          override fun onCompleted(composition: Composition, exportResult: ExportResult) {
+                                              mainHandler.removeCallbacks(progressRunnable)
+                                              Executors.newSingleThreadExecutor().execute {
+                                                  val msg = saveVideoToGallery(context, outFile)
+                                                  mainHandler.post {
+                                                      isExporting = false
+                                                      exportProgress = 1f
+                                                      statusText = msg
+                                                  }
+                                              }
+                                          }
+
+                                          override fun onError(
+                                              composition: Composition,
+                                              exportResult: ExportResult,
+                                              exportException: ExportException
+                                          ) {
+                                              mainHandler.removeCallbacks(progressRunnable)
+                                              isExporting = false
+                                              statusText = "فشل التصدير: ${exportException.message}"
+                                          }
+                                      })
+                                      .build()
+
+                                  transformerRef = transformer
+                                  val pip = overlayVideoUri
+                                  if (pip != null) {
+                                      transformer.start(buildPipComposition(base, pip, exportRes), outFile.absolutePath)
+                                  } else {
+                                      val itemBuilder = MediaItem.Builder().setUri(base)
+                                      if (trimEndMs > trimStartMs + 250L && durationMs > 0L && (trimStartMs > 0L || trimEndMs < durationMs)) {
+                                          itemBuilder.setClippingConfiguration(
+                                              MediaItem.ClippingConfiguration.Builder()
+                                                  .setStartPositionMs(trimStartMs)
+                                                  .setEndPositionMs(trimEndMs)
+                                                  .build()
+                                          )
+                                      }
+                                      val effectsList = mutableListOf<Effect>(
+                                          LiveColorAndMaskEffect(baseShaderState, enableColor = true, enableMask = true),
+                                          overlayEffectsPack
+                                      )
+                                      exportRes.shortSide?.let { side ->
+                                          effectsList.add(Presentation.createForShortSide(side))
+                                      }
+                                      val edited = EditedMediaItem.Builder(itemBuilder.build())
+                                          .setEffects(Effects(emptyList(), effectsList))
+                                          .build()
+                                      transformer.start(edited, outFile.absolutePath)
+                                  }
+                                  mainHandler.post(progressRunnable)
+                              },
+                              enabled = videoUri != null && !isExporting,
+                              colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF00D2FF), contentColor = Color.Black),
+                              contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                          ) {
+                              Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                              Spacer(Modifier.width(4.dp))
+                              Text("تصدير", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                          }
+                      }
+                  }
+
+                  // 2. Preview Area
                   Box(
                       modifier = Modifier
                           .fillMaxWidth()
-                          .weight(1f)
-                          .background(Color(0xFF1A1D26), RoundedCornerShape(16.dp)),
+                          .weight(0.40f)
+                          .background(Color.Black),
                       contentAlignment = Alignment.Center
                   ) {
-                      if (selectedUri != null) {
+                      if (videoUri != null) {
+                          val playerToAttach = if (overlayVideoUri != null && compPlayer != null) compPlayer!! else exoPlayer
                           AndroidView(
                               factory = { ctx ->
                                   PlayerView(ctx).apply {
-                                      player = exoPlayer
+                                      useController = false
+                                      player = playerToAttach
                                   }
+                              },
+                              update = { pv ->
+                                  if (pv.player !== playerToAttach) pv.player = playerToAttach
                               },
                               modifier = Modifier.fillMaxSize()
                           )
                       } else {
-                          Text(
-                              text = "منطقة المعاينة",
-                              color = Color(0xFF8A90A6),
-                              fontSize = 16.sp
-                          )
+                          Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                              Icon(
+                                  Icons.Default.VideoLibrary,
+                                  contentDescription = null,
+                                  tint = Color(0xFF4A5168),
+                                  modifier = Modifier.size(48.dp)
+                              )
+                              Spacer(Modifier.height(8.dp))
+                              Text("اضغط (فيديو) بالأعلى لاختيار مقطع", color = Color(0xFF8A90A6), fontSize = 14.sp)
+                          }
                       }
                   }
 
-                  Text(
-                      text = "الفلاتر اللونية (تُطبق عند التصدير):",
-                      color = Color(0xFFD0D5E5),
-                      fontSize = 14.sp
-                  )
-
-                  Row(
+                  // 3. Playback Bar & Multi-track Timeline
+                  Column(
                       modifier = Modifier
                           .fillMaxWidth()
-                          .horizontalScroll(rememberScrollState()),
-                      horizontalArrangement = Arrangement.spacedBy(8.dp)
+                          .background(Color(0xFF10131B))
+                          .padding(horizontal = 12.dp, vertical = 6.dp)
                   ) {
-                      filters.forEachIndexed { index, title ->
-                          FilterChip(
-                              selected = selectedFilterIndex == index,
-                              onClick = { selectedFilterIndex = index },
-                              label = { Text(title) }
+                      Row(
+                          modifier = Modifier.fillMaxWidth(),
+                          verticalAlignment = Alignment.CenterVertically,
+                          horizontalArrangement = Arrangement.SpaceBetween
+                      ) {
+                          Text(
+                              text = "${formatMs(currentPosMs)} / ${formatMs(durationMs)}",
+                              color = Color(0xFFB0B7CC),
+                              fontSize = 11.sp
+                          )
+                          IconButton(
+                              onClick = {
+                                  val p = activePlayer()
+                                  if (p.isPlaying) p.pause() else p.play()
+                              },
+                              enabled = videoUri != null,
+                              modifier = Modifier
+                                  .size(34.dp)
+                                  .background(Color(0xFF00D2FF), CircleShape)
+                          ) {
+                              Icon(
+                                  if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                  contentDescription = null,
+                                  tint = Color.Black
+                              )
+                          }
+                          Text(
+                              text = statusText,
+                              color = Color(0xFF56CCF2),
+                              fontSize = 11.sp,
+                              maxLines = 1,
+                              overflow = TextOverflow.Ellipsis,
+                              modifier = Modifier.widthIn(max = 170.dp)
                           )
                       }
-                  }
 
-                  if (isExporting) {
-                      LinearProgressIndicator(
-                          progress = { exportProgress },
-                          modifier = Modifier.fillMaxWidth()
-                      )
-                  }
-
-                  Text(
-                      text = statusText,
-                      color = Color(0xFF56CCF2),
-                      fontSize = 13.sp
-                  )
-
-                  Row(
-                      modifier = Modifier.fillMaxWidth(),
-                      horizontalArrangement = Arrangement.spacedBy(10.dp)
-                  ) {
-                      Button(
-                          onClick = {
-                              pickerLauncher.launch(
-                                  PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
-                              )
-                          },
-                          enabled = !isExporting,
-                          modifier = Modifier.weight(1f)
-                      ) {
-                          Text("اختيار فيديو")
+                      if (isExporting) {
+                          LinearProgressIndicator(
+                              progress = { exportProgress },
+                              modifier = Modifier
+                                  .fillMaxWidth()
+                                  .padding(vertical = 4.dp)
+                          )
                       }
 
-                      Button(
-                          onClick = {
-                              val uri = selectedUri ?: return@Button
-                              isExporting = true
-                              exportProgress = 0f
-                              statusText = "جارٍ المعالجة والتصدير..."
-
-                              val videoEffects: List<Effect> = when (selectedFilterIndex) {
-                                  1 -> listOf(
-                                      RgbAdjustment.Builder()
-                                          .setRedScale(1.22f)
-                                          .setGreenScale(1.05f)
-                                          .setBlueScale(0.80f)
-                                          .build()
+                      // Visual Timeline Tracks
+                      if (videoUri != null) {
+                          val total = durationMs.coerceAtLeast(1000L).toFloat()
+                          val progressFraction = (currentPosMs / total).coerceIn(0f, 1f)
+                          Spacer(Modifier.height(4.dp))
+                          // Video track
+                          Box(
+                              modifier = Modifier
+                                  .fillMaxWidth()
+                                  .height(22.dp)
+                                  .clip(RoundedCornerShape(6.dp))
+                                  .background(Color(0xFF1D3557))
+                          ) {
+                              Box(
+                                  modifier = Modifier
+                                      .fillMaxHeight()
+                                      .fillMaxWidth(progressFraction)
+                                      .background(Color(0xFF2B6CB0))
+                              )
+                              Text(
+                                  "الفيديو الأساسي (${formatMs(trimEndMs - trimStartMs)})",
+                                  color = Color.White,
+                                  fontSize = 10.sp,
+                                  modifier = Modifier.align(Alignment.CenterStart).padding(horizontal = 8.dp)
+                              )
+                          }
+                          if (overlayVideoUri != null || overlayImageBitmap != null) {
+                              Spacer(Modifier.height(3.dp))
+                              Box(
+                                  modifier = Modifier
+                                      .fillMaxWidth()
+                                      .height(16.dp)
+                                      .clip(RoundedCornerShape(5.dp))
+                                      .background(Color(0xFF553C9A))
+                              ) {
+                                  Text(
+                                      if (overlayVideoUri != null) "تراكب فيديو (PiP) + ${maskShape.title}" else "تراكب صورة + ${maskShape.title}",
+                                      color = Color.White,
+                                      fontSize = 9.sp,
+                                      modifier = Modifier.align(Alignment.CenterStart).padding(horizontal = 8.dp)
                                   )
-                                  2 -> listOf(Contrast(0.35f))
-                                  3 -> listOf(HslAdjustment.Builder().adjustSaturation(-100f).build())
-                                  4 -> listOf(
-                                      RgbAdjustment.Builder()
-                                          .setRedScale(0.82f)
-                                          .setGreenScale(0.95f)
-                                          .setBlueScale(1.25f)
-                                          .build()
-                                  )
-                                  else -> emptyList()
                               }
+                          }
+                          if (captions.isNotEmpty()) {
+                              Spacer(Modifier.height(3.dp))
+                              Box(
+                                  modifier = Modifier
+                                      .fillMaxWidth()
+                                      .height(16.dp)
+                                      .clip(RoundedCornerShape(5.dp))
+                                      .background(Color(0xFF2F855A))
+                              ) {
+                                  Text(
+                                      "الترجمة (${captions.size} جمل)",
+                                      color = Color.White,
+                                      fontSize = 9.sp,
+                                      modifier = Modifier.align(Alignment.CenterStart).padding(horizontal = 8.dp)
+                                  )
+                              }
+                          }
+                      }
+                  }
 
-                              val outFile = File(context.cacheDir, "montaj_${System.currentTimeMillis()}.mp4")
-                              val mainHandler = Handler(Looper.getMainLooper())
-                              val progressHolder = ProgressHolder()
-                              var transformerRef: Transformer? = null
-
-                              val progressRunnable = object : Runnable {
-                                  override fun run() {
-                                      val t = transformerRef ?: return
-                                      val state = t.getProgress(progressHolder)
-                                      if (state == Transformer.PROGRESS_STATE_AVAILABLE) {
-                                          exportProgress = progressHolder.progress / 100f
-                                          statusText = "جارٍ التصدير: ${progressHolder.progress}%"
+                  // 4. Active Tool Panel
+                  Box(
+                      modifier = Modifier
+                          .fillMaxWidth()
+                          .weight(0.32f)
+                          .background(Color(0xFF141821))
+                          .padding(horizontal = 14.dp, vertical = 10.dp)
+                  ) {
+                      Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                          when (activeTab) {
+                              EditorTab.TRIM -> {
+                                  Text("قص الفيديو (Trim)", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                                  if (durationMs > 500L) {
+                                      Text(
+                                          "من ${formatMs(trimStartMs)} إلى ${formatMs(trimEndMs)}",
+                                          color = Color(0xFF00D2FF),
+                                          fontSize = 12.sp
+                                      )
+                                      RangeSlider(
+                                          value = trimStartMs.toFloat()..trimEndMs.coerceAtLeast(trimStartMs + 300L).toFloat(),
+                                          onValueChange = { range ->
+                                              trimStartMs = range.start.toLong()
+                                              trimEndMs = range.endInclusive.toLong().coerceAtLeast(trimStartMs + 300L)
+                                          },
+                                          valueRange = 0f..durationMs.toFloat()
+                                      )
+                                      TextButton(onClick = {
+                                          trimStartMs = 0L
+                                          trimEndMs = durationMs
+                                      }) {
+                                          Text("إعادة ضبط القص الكامل")
                                       }
-                                      if (isExporting) {
-                                          mainHandler.postDelayed(this, 250)
-                                      }
+                                  } else {
+                                      Text("اختر فيديو أولاً لتفعيل القص", color = Color(0xFF8A90A6), fontSize = 12.sp)
                                   }
                               }
 
-                              val transformer = Transformer.Builder(context)
-                                  .addListener(object : Transformer.Listener {
-                                      override fun onCompleted(composition: Composition, exportResult: ExportResult) {
-                                          mainHandler.removeCallbacks(progressRunnable)
-                                          Executors.newSingleThreadExecutor().execute {
-                                              val msg = saveVideoToGallery(context, outFile)
-                                              mainHandler.post {
-                                                  isExporting = false
-                                                  exportProgress = 1f
-                                                  statusText = msg
+                              EditorTab.COLOR -> {
+                                  Text("فلاتر لونية وتعديل 4K (معاينة حية)", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                                  val presets = listOf("أصلي", "سينمائي", "تباين حاد", "أبيض وأسود", "ليلي", "ذهبي")
+                                  Row(
+                                      modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                      horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                  ) {
+                                      presets.forEachIndexed { idx, name ->
+                                          FilterChip(
+                                              selected = selectedPreset == idx,
+                                              onClick = {
+                                                  selectedPreset = idx
+                                                  when (idx) {
+                                                      0 -> { brightness = 0f; contrast = 1f; saturation = 1f; warmth = 0f }
+                                                      1 -> { brightness = 0.02f; contrast = 1.18f; saturation = 1.15f; warmth = 0.45f }
+                                                      2 -> { brightness = 0f; contrast = 1.40f; saturation = 1.25f; warmth = 0f }
+                                                      3 -> { brightness = 0.02f; contrast = 1.22f; saturation = 0f; warmth = 0f }
+                                                      4 -> { brightness = -0.04f; contrast = 1.15f; saturation = 0.90f; warmth = -0.55f }
+                                                      5 -> { brightness = 0.05f; contrast = 1.12f; saturation = 1.35f; warmth = 0.65f }
+                                                  }
+                                              },
+                                              label = { Text(name, fontSize = 12.sp) }
+                                          )
+                                      }
+                                  }
+                                  LabeledSlider("السطوع", brightness, -0.35f..0.35f) { brightness = it }
+                                  LabeledSlider("التباين", contrast, 0.5f..1.8f) { contrast = it }
+                                  LabeledSlider("التشبع", saturation, 0f..2f) { saturation = it }
+                                  LabeledSlider("الدفء", warmth, -1f..1f) { warmth = it }
+                              }
+
+                              EditorTab.OVERLAY -> {
+                                  Text("التراكب (Overlay / PiP)", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                                  Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                      Button(
+                                          onClick = {
+                                              pipVideoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly))
+                                          },
+                                          modifier = Modifier.weight(1f),
+                                          contentPadding = PaddingValues(vertical = 8.dp)
+                                      ) {
+                                          Text("فيديو تراكب", fontSize = 12.sp)
+                                      }
+                                      Button(
+                                          onClick = {
+                                              overlayImgPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                                          },
+                                          modifier = Modifier.weight(1f),
+                                          contentPadding = PaddingValues(vertical = 8.dp)
+                                      ) {
+                                          Text("صورة / ملصق", fontSize = 12.sp)
+                                      }
+                                      if (overlayVideoUri != null || overlayImageBitmap != null) {
+                                          OutlinedButton(onClick = {
+                                              overlayVideoUri = null
+                                              overlayImageBitmap = null
+                                          }) {
+                                              Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(16.dp))
+                                          }
+                                      }
+                                  }
+                                  LabeledSlider("الحجم", overlayScale, 0.12f..1.0f) { overlayScale = it }
+                                  LabeledSlider("الموضع أفقي X", overlayX, 0.05f..0.95f) { overlayX = it }
+                                  LabeledSlider("الموضع عمودي Y", overlayY, 0.05f..0.95f) { overlayY = it }
+                                  LabeledSlider("الشفافية", overlayAlpha, 0.1f..1.0f) { overlayAlpha = it }
+                              }
+
+                              EditorTab.MASK -> {
+                                  Text("القناع (Mask - OpenGL)", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                                  Row(
+                                      modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                      horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                  ) {
+                                      MaskShape.entries.forEach { shape ->
+                                          FilterChip(
+                                              selected = maskShape == shape,
+                                              onClick = { maskShape = shape },
+                                              label = { Text(shape.title, fontSize = 12.sp) }
+                                          )
+                                      }
+                                      FilterChip(
+                                          selected = maskInvert,
+                                          onClick = { maskInvert = !maskInvert },
+                                          label = { Text("عكس", fontSize = 12.sp) }
+                                      )
+                                  }
+                                  if (maskShape != MaskShape.NONE) {
+                                      LabeledSlider("الحجم", maskSize, 0.08f..0.75f) { maskSize = it }
+                                      LabeledSlider("تنعيم الحواف", maskFeather, 0f..0.25f) { maskFeather = it }
+                                      LabeledSlider("المركز X", maskX, 0.1f..0.9f) { maskX = it }
+                                      LabeledSlider("المركز Y", maskY, 0.1f..0.9f) { maskY = it }
+                                  } else {
+                                      Text("اختر شكل القناع (يطبق على التراكب إن وجد، أو على الفيديو)", color = Color(0xFF8A90A6), fontSize = 11.sp)
+                                  }
+                              }
+
+                              EditorTab.CAPTIONS -> {
+                                  Text("الكتابة التلقائية والترجمة", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                                  // Auto Whisper Transcription
+                                  Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                      OutlinedTextField(
+                                          value = whisperApiKey,
+                                          onValueChange = { whisperApiKey = it },
+                                          label = { Text("مفتاح Groq أو OpenAI (اختياري)", fontSize = 11.sp) },
+                                          singleLine = true,
+                                          modifier = Modifier.weight(1f)
+                                      )
+                                      FilterChip(
+                                          selected = useGroq,
+                                          onClick = { useGroq = !useGroq },
+                                          label = { Text(if (useGroq) "Groq" else "OpenAI", fontSize = 11.sp) }
+                                      )
+                                  }
+                                  Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                      Button(
+                                          onClick = {
+                                              val uri = videoUri ?: return@Button
+                                              if (whisperApiKey.isBlank()) {
+                                                  statusText = "أدخل مفتاح Groq/OpenAI أو استورد ملف .srt"
+                                                  return@Button
+                                              }
+                                              isTranscribing = true
+                                              Executors.newSingleThreadExecutor().execute {
+                                                  val res = transcribeWithWhisperApi(context, uri, whisperApiKey, useGroq) { msg ->
+                                                      Handler(Looper.getMainLooper()).post { statusText = msg }
+                                                  }
+                                                  Handler(Looper.getMainLooper()).post {
+                                                      isTranscribing = false
+                                                      res.onSuccess { list ->
+                                                          captions.clear()
+                                                          captions.addAll(list)
+                                                          statusText = "تم توليد ${list.size} جملة تلقائياً!"
+                                                      }.onFailure { err ->
+                                                          statusText = "خطأ التوليد: ${err.message}"
+                                                      }
+                                                  }
+                                              }
+                                          },
+                                          enabled = videoUri != null && !isTranscribing,
+                                          modifier = Modifier.weight(1f)
+                                      ) {
+                                          Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
+                                          Spacer(Modifier.width(4.dp))
+                                          Text(if (isTranscribing) "جارٍ التحويل..." else "كتابة تلقائية", fontSize = 12.sp)
+                                      }
+                                      OutlinedButton(onClick = { srtPicker.launch(arrayOf("*/*")) }) {
+                                          Text("استيراد SRT/VTT", fontSize = 11.sp)
+                                      }
+                                  }
+
+                                  // Manual add at current time
+                                  Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                      OutlinedTextField(
+                                          value = manualCapText,
+                                          onValueChange = { manualCapText = it },
+                                          label = { Text("إضافة نص عند الوقت الحالي", fontSize = 11.sp) },
+                                          singleLine = true,
+                                          modifier = Modifier.weight(1f)
+                                      )
+                                      IconButton(
+                                          onClick = {
+                                              if (manualCapText.isNotBlank()) {
+                                                  val start = currentPosMs
+                                                  val end = (start + 2500L).coerceAtMost(durationMs.coerceAtLeast(start + 2500L))
+                                                  captions.add(CaptionItem(System.currentTimeMillis(), start, end, manualCapText.trim()))
+                                                  manualCapText = ""
+                                              }
+                                          },
+                                          modifier = Modifier.background(Color(0xFF00D2FF), CircleShape)
+                                      ) {
+                                          Icon(Icons.Default.Add, contentDescription = null, tint = Color.Black)
+                                      }
+                                  }
+
+                                  Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                      CaptionStyle.entries.forEach { st ->
+                                          FilterChip(
+                                              selected = captionStyle == st,
+                                              onClick = { captionStyle = st },
+                                              label = { Text(st.title, fontSize = 11.sp) }
+                                          )
+                                      }
+                                  }
+                                  LabeledSlider("حجم النص", captionFontSize, 16f..42f) { captionFontSize = it }
+                                  LabeledSlider("ارتفاع النص", captionY, 0.15f..0.90f) { captionY = it }
+
+                                  if (captions.isNotEmpty()) {
+                                      captions.toList().forEach { cap ->
+                                          Row(
+                                              modifier = Modifier
+                                                  .fillMaxWidth()
+                                                  .background(Color(0xFF1D2230), RoundedCornerShape(8.dp))
+                                                  .padding(horizontal = 10.dp, vertical = 6.dp),
+                                              verticalAlignment = Alignment.CenterVertically,
+                                              horizontalArrangement = Arrangement.SpaceBetween
+                                          ) {
+                                              Column(modifier = Modifier.weight(1f)) {
+                                                  Text(cap.text, color = Color.White, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                  Text("${formatMs(cap.startMs)} - ${formatMs(cap.endMs)}", color = Color(0xFF8A90A6), fontSize = 10.sp)
+                                              }
+                                              IconButton(onClick = { captions.remove(cap) }, modifier = Modifier.size(28.dp)) {
+                                                  Icon(Icons.Default.Delete, contentDescription = null, tint = Color(0xFFFF6B6B), modifier = Modifier.size(16.dp))
                                               }
                                           }
                                       }
+                                  }
+                              }
+                          }
+                      }
+                  }
 
-                                      override fun onError(
-                                          composition: Composition,
-                                          exportResult: ExportResult,
-                                          exportException: ExportException
-                                      ) {
-                                          mainHandler.removeCallbacks(progressRunnable)
-                                          isExporting = false
-                                          statusText = "خطأ في التصدير: ${exportException.message}"
-                                      }
-                                  })
-                                  .build()
-
-                              transformerRef = transformer
-                              val editedItem = EditedMediaItem.Builder(MediaItem.fromUri(uri))
-                                  .setEffects(Effects(emptyList(), videoEffects))
-                                  .build()
-
-                              transformer.start(editedItem, outFile.absolutePath)
-                              mainHandler.post(progressRunnable)
-                          },
-                          enabled = selectedUri != null && !isExporting,
-                          modifier = Modifier.weight(1f)
-                      ) {
-                          Text("تصدير الفيديو")
+                  // 5. Bottom CapCut Navigation Bar
+                  Row(
+                      modifier = Modifier
+                          .fillMaxWidth()
+                          .background(Color(0xFF0B0D12))
+                          .border(0.5.dp, Color(0xFF222836))
+                          .padding(vertical = 8.dp),
+                      horizontalArrangement = Arrangement.SpaceEvenly
+                  ) {
+                      EditorTab.entries.forEach { tab ->
+                          val selected = activeTab == tab
+                          Column(
+                              horizontalAlignment = Alignment.CenterHorizontally,
+                              modifier = Modifier
+                                  .clip(RoundedCornerShape(10.dp))
+                                  .clickable { activeTab = tab }
+                                  .padding(horizontal = 10.dp, vertical = 4.dp)
+                          ) {
+                              Icon(
+                                  tab.icon,
+                                  contentDescription = null,
+                                  tint = if (selected) Color(0xFF00D2FF) else Color(0xFF8A90A6),
+                                  modifier = Modifier.size(22.dp)
+                              )
+                              Spacer(Modifier.height(2.dp))
+                              Text(
+                                  text = tab.title,
+                                  color = if (selected) Color(0xFF00D2FF) else Color(0xFF8A90A6),
+                                  fontSize = 11.sp,
+                                  fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal
+                              )
+                          }
                       }
                   }
               }
+          }
+
+          @Composable
+          fun LabeledSlider(
+              label: String,
+              value: Float,
+              range: ClosedFloatingPointRange<Float>,
+              onValueChange: (Float) -> Unit
+          ) {
+              Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                  Text(label, color = Color(0xFFD0D5E5), fontSize = 11.sp, modifier = Modifier.width(84.dp))
+                  Slider(
+                      value = value.coerceIn(range.start, range.endInclusive),
+                      onValueChange = onValueChange,
+                      valueRange = range,
+                      modifier = Modifier.weight(1f)
+                  )
+              }
+          }
+
+          fun formatMs(ms: Long): String {
+              val totalSec = (ms / 1000L).coerceAtLeast(0L)
+              val min = totalSec / 60L
+              val sec = totalSec % 60L
+              return "%02d:%02d".format(min, sec)
           }
 
           fun saveVideoToGallery(context: Context, tempFile: File): String {
@@ -426,8 +1733,7 @@ jobs:
                       }
                       val resolver = context.contentResolver
                       val itemUri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
-                          ?: return "فشل إنشاء ملف في المعرض"
-
+                          ?: return "فشل إنشاء ملف في الاستوديو"
                       resolver.openOutputStream(itemUri)?.use { out ->
                           tempFile.inputStream().use { input -> input.copyTo(out) }
                       }
@@ -451,11 +1757,11 @@ jobs:
 
       - name: Build Debug APK
         run: |
-          cd montaj_v1
+          cd montaj_v2
           gradle --no-daemon assembleDebug
 
       - name: Upload APK
         uses: actions/upload-artifact@v7
         with:
-          name: MontajPro-v1-APK
-          path: montaj_v1/app/build/outputs/apk/debug/*.apk
+          name: MontajPro-v2-APK
+          path: montaj_v2/app/build/outputs/apk/debug/*.apk
