@@ -1,4 +1,4 @@
-name: Build MontajPro APK
+name: Build MontajPro v1
 
 on:
   push:
@@ -9,14 +9,6 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v7
-
-      - name: Unzip project
-        run: |
-          mkdir -p src_project
-          unzip -q "MontajPro_Android_0.21.zip" -d src_project
-
       - name: Set up JDK 17
         uses: actions/setup-java@v6
         with:
@@ -26,23 +18,444 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v6
         with:
-          gradle-version: '8.14.3'
+          gradle-version: '8.11.1'
+
+      - name: Create Clean MontajPro v1 Project
+        run: |
+          mkdir -p montaj_v1/app/src/main/java/com/montajpro/app
+
+          cat << 'EOF' > montaj_v1/settings.gradle.kts
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "MontajPro"
+          include(":app")
+          EOF
+
+          cat << 'EOF' > montaj_v1/build.gradle.kts
+          plugins {
+              id("com.android.application") version "8.9.1" apply false
+              id("org.jetbrains.kotlin.android") version "2.1.20" apply false
+              id("org.jetbrains.kotlin.plugin.compose") version "2.1.20" apply false
+          }
+          EOF
+
+          cat << 'EOF' > montaj_v1/gradle.properties
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          kotlin.code.style=official
+          android.nonTransitiveRClass=true
+          EOF
+
+          cat << 'EOF' > montaj_v1/app/build.gradle.kts
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+              id("org.jetbrains.kotlin.plugin.compose")
+          }
+
+          android {
+              namespace = "com.montajpro.app"
+              compileSdk = 35
+
+              defaultConfig {
+                  applicationId = "com.montajpro.app"
+                  minSdk = 24
+                  targetSdk = 35
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+
+              buildFeatures {
+                  compose = true
+              }
+          }
+
+          dependencies {
+              val composeBom = platform("androidx.compose:compose-bom:2025.03.01")
+              implementation(composeBom)
+              implementation("androidx.core:core-ktx:1.15.0")
+              implementation("androidx.activity:activity-compose:1.10.1")
+              implementation("androidx.compose.ui:ui")
+              implementation("androidx.compose.material3:material3")
+
+              val media3Version = "1.8.0"
+              implementation("androidx.media3:media3-exoplayer:$media3Version")
+              implementation("androidx.media3:media3-ui:$media3Version")
+              implementation("androidx.media3:media3-transformer:$media3Version")
+              implementation("androidx.media3:media3-effect:$media3Version")
+              implementation("androidx.media3:media3-common:$media3Version")
+          }
+          EOF
+
+          cat << 'EOF' > montaj_v1/app/src/main/AndroidManifest.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application
+                  android:allowBackup="true"
+                  android:label="MontajPro"
+                  android:theme="@android:style/Theme.Material.NoActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat << 'EOF' > montaj_v1/app/src/main/java/com/montajpro/app/MainActivity.kt
+          @file:OptIn(androidx.media3.common.util.UnstableApi::class)
+
+          package com.montajpro.app
+
+          import android.content.ContentValues
+          import android.content.Context
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.os.Environment
+          import android.os.Handler
+          import android.os.Looper
+          import android.provider.MediaStore
+          import androidx.activity.ComponentActivity
+          import androidx.activity.compose.rememberLauncherForActivityResult
+          import androidx.activity.compose.setContent
+          import androidx.activity.result.PickVisualMediaRequest
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.compose.foundation.background
+          import androidx.compose.foundation.horizontalScroll
+          import androidx.compose.foundation.layout.*
+          import androidx.compose.foundation.rememberScrollState
+          import androidx.compose.foundation.shape.RoundedCornerShape
+          import androidx.compose.material3.*
+          import androidx.compose.runtime.*
+          import androidx.compose.ui.Alignment
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.graphics.Color
+          import androidx.compose.ui.platform.LocalContext
+          import androidx.compose.ui.text.font.FontWeight
+          import androidx.compose.ui.unit.dp
+          import androidx.compose.ui.unit.sp
+          import androidx.compose.ui.viewinterop.AndroidView
+          import androidx.media3.common.Effect
+          import androidx.media3.common.MediaItem
+          import androidx.media3.effect.Contrast
+          import androidx.media3.effect.HslAdjustment
+          import androidx.media3.effect.RgbAdjustment
+          import androidx.media3.exoplayer.ExoPlayer
+          import androidx.media3.transformer.Composition
+          import androidx.media3.transformer.EditedMediaItem
+          import androidx.media3.transformer.Effects
+          import androidx.media3.transformer.ExportException
+          import androidx.media3.transformer.ExportResult
+          import androidx.media3.transformer.ProgressHolder
+          import androidx.media3.transformer.Transformer
+          import androidx.media3.ui.PlayerView
+          import java.io.File
+          import java.util.concurrent.Executors
+
+          class MainActivity : ComponentActivity() {
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  setContent {
+                      MaterialTheme(colorScheme = darkColorScheme()) {
+                          MontajProHome()
+                      }
+                  }
+              }
+          }
+
+          @Composable
+          fun MontajProHome() {
+              val context = LocalContext.current
+              var selectedUri by remember { mutableStateOf<Uri?>(null) }
+              var selectedFilterIndex by remember { mutableIntStateOf(0) }
+              var isExporting by remember { mutableStateOf(false) }
+              var exportProgress by remember { mutableFloatStateOf(0f) }
+              var statusText by remember { mutableStateOf("اختر فيديو من المعرض للبدء") }
+
+              val filters = listOf(
+                  "أصلي",
+                  "سينمائي دافئ",
+                  "تباين عالٍ",
+                  "أبيض وأسود",
+                  "ليلي بارد"
+              )
+
+              val exoPlayer = remember(context) {
+                  ExoPlayer.Builder(context).build()
+              }
+
+              DisposableEffect(exoPlayer) {
+                  onDispose { exoPlayer.release() }
+              }
+
+              LaunchedEffect(selectedUri) {
+                  selectedUri?.let { uri ->
+                      exoPlayer.setMediaItem(MediaItem.fromUri(uri))
+                      exoPlayer.prepare()
+                      exoPlayer.playWhenReady = true
+                  }
+              }
+
+              val pickerLauncher = rememberLauncherForActivityResult(
+                  contract = ActivityResultContracts.PickVisualMedia()
+              ) { uri ->
+                  if (uri != null) {
+                      selectedUri = uri
+                      statusText = "الفيديو جاهز! اختر فلتراً ثم اضغط تصدير"
+                  }
+              }
+
+              Column(
+                  modifier = Modifier
+                      .fillMaxSize()
+                      .background(Color(0xFF0F1117))
+                      .padding(16.dp),
+                  verticalArrangement = Arrangement.spacedBy(14.dp)
+              ) {
+                  Text(
+                      text = "MontajPro v1",
+                      color = Color.White,
+                      fontSize = 22.sp,
+                      fontWeight = FontWeight.Bold
+                  )
+
+                  Box(
+                      modifier = Modifier
+                          .fillMaxWidth()
+                          .weight(1f)
+                          .background(Color(0xFF1A1D26), RoundedCornerShape(16.dp)),
+                      contentAlignment = Alignment.Center
+                  ) {
+                      if (selectedUri != null) {
+                          AndroidView(
+                              factory = { ctx ->
+                                  PlayerView(ctx).apply {
+                                      player = exoPlayer
+                                  }
+                              },
+                              modifier = Modifier.fillMaxSize()
+                          )
+                      } else {
+                          Text(
+                              text = "منطقة المعاينة",
+                              color = Color(0xFF8A90A6),
+                              fontSize = 16.sp
+                          )
+                      }
+                  }
+
+                  Text(
+                      text = "الفلاتر اللونية (تُطبق عند التصدير):",
+                      color = Color(0xFFD0D5E5),
+                      fontSize = 14.sp
+                  )
+
+                  Row(
+                      modifier = Modifier
+                          .fillMaxWidth()
+                          .horizontalScroll(rememberScrollState()),
+                      horizontalArrangement = Arrangement.spacedBy(8.dp)
+                  ) {
+                      filters.forEachIndexed { index, title ->
+                          FilterChip(
+                              selected = selectedFilterIndex == index,
+                              onClick = { selectedFilterIndex = index },
+                              label = { Text(title) }
+                          )
+                      }
+                  }
+
+                  if (isExporting) {
+                      LinearProgressIndicator(
+                          progress = { exportProgress },
+                          modifier = Modifier.fillMaxWidth()
+                      )
+                  }
+
+                  Text(
+                      text = statusText,
+                      color = Color(0xFF56CCF2),
+                      fontSize = 13.sp
+                  )
+
+                  Row(
+                      modifier = Modifier.fillMaxWidth(),
+                      horizontalArrangement = Arrangement.spacedBy(10.dp)
+                  ) {
+                      Button(
+                          onClick = {
+                              pickerLauncher.launch(
+                                  PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
+                              )
+                          },
+                          enabled = !isExporting,
+                          modifier = Modifier.weight(1f)
+                      ) {
+                          Text("اختيار فيديو")
+                      }
+
+                      Button(
+                          onClick = {
+                              val uri = selectedUri ?: return@Button
+                              isExporting = true
+                              exportProgress = 0f
+                              statusText = "جارٍ المعالجة والتصدير..."
+
+                              val videoEffects: List<Effect> = when (selectedFilterIndex) {
+                                  1 -> listOf(
+                                      RgbAdjustment.Builder()
+                                          .setRedScale(1.22f)
+                                          .setGreenScale(1.05f)
+                                          .setBlueScale(0.80f)
+                                          .build()
+                                  )
+                                  2 -> listOf(Contrast(0.35f))
+                                  3 -> listOf(HslAdjustment.Builder().adjustSaturation(-100f).build())
+                                  4 -> listOf(
+                                      RgbAdjustment.Builder()
+                                          .setRedScale(0.82f)
+                                          .setGreenScale(0.95f)
+                                          .setBlueScale(1.25f)
+                                          .build()
+                                  )
+                                  else -> emptyList()
+                              }
+
+                              val outFile = File(context.cacheDir, "montaj_${System.currentTimeMillis()}.mp4")
+                              val mainHandler = Handler(Looper.getMainLooper())
+                              val progressHolder = ProgressHolder()
+                              var transformerRef: Transformer? = null
+
+                              val progressRunnable = object : Runnable {
+                                  override fun run() {
+                                      val t = transformerRef ?: return
+                                      val state = t.getProgress(progressHolder)
+                                      if (state == Transformer.PROGRESS_STATE_AVAILABLE) {
+                                          exportProgress = progressHolder.progress / 100f
+                                          statusText = "جارٍ التصدير: ${progressHolder.progress}%"
+                                      }
+                                      if (isExporting) {
+                                          mainHandler.postDelayed(this, 250)
+                                      }
+                                  }
+                              }
+
+                              val transformer = Transformer.Builder(context)
+                                  .addListener(object : Transformer.Listener {
+                                      override fun onCompleted(composition: Composition, exportResult: ExportResult) {
+                                          mainHandler.removeCallbacks(progressRunnable)
+                                          Executors.newSingleThreadExecutor().execute {
+                                              val msg = saveVideoToGallery(context, outFile)
+                                              mainHandler.post {
+                                                  isExporting = false
+                                                  exportProgress = 1f
+                                                  statusText = msg
+                                              }
+                                          }
+                                      }
+
+                                      override fun onError(
+                                          composition: Composition,
+                                          exportResult: ExportResult,
+                                          exportException: ExportException
+                                      ) {
+                                          mainHandler.removeCallbacks(progressRunnable)
+                                          isExporting = false
+                                          statusText = "خطأ في التصدير: ${exportException.message}"
+                                      }
+                                  })
+                                  .build()
+
+                              transformerRef = transformer
+                              val editedItem = EditedMediaItem.Builder(MediaItem.fromUri(uri))
+                                  .setEffects(Effects(emptyList(), videoEffects))
+                                  .build()
+
+                              transformer.start(editedItem, outFile.absolutePath)
+                              mainHandler.post(progressRunnable)
+                          },
+                          enabled = selectedUri != null && !isExporting,
+                          modifier = Modifier.weight(1f)
+                      ) {
+                          Text("تصدير الفيديو")
+                      }
+                  }
+              }
+          }
+
+          fun saveVideoToGallery(context: Context, tempFile: File): String {
+              return try {
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                      val values = ContentValues().apply {
+                          put(MediaStore.Video.Media.DISPLAY_NAME, "MontajPro_${System.currentTimeMillis()}.mp4")
+                          put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+                          put(MediaStore.Video.Media.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/MontajPro")
+                          put(MediaStore.Video.Media.IS_PENDING, 1)
+                      }
+                      val resolver = context.contentResolver
+                      val itemUri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
+                          ?: return "فشل إنشاء ملف في المعرض"
+
+                      resolver.openOutputStream(itemUri)?.use { out ->
+                          tempFile.inputStream().use { input -> input.copyTo(out) }
+                      }
+                      values.clear()
+                      values.put(MediaStore.Video.Media.IS_PENDING, 0)
+                      resolver.update(itemUri, values, null, null)
+                      tempFile.delete()
+                      "تم الحفظ بنجاح في الاستوديو (Movies/MontajPro)!"
+                  } else {
+                      val dir = context.getExternalFilesDir(Environment.DIRECTORY_MOVIES)
+                      val dest = File(dir, "MontajPro_${System.currentTimeMillis()}.mp4")
+                      tempFile.copyTo(dest, overwrite = true)
+                      tempFile.delete()
+                      "تم الحفظ في: ${dest.absolutePath}"
+                  }
+              } catch (e: Exception) {
+                  "خطأ أثناء الحفظ: ${e.message}"
+              }
+          }
+          EOF
 
       - name: Build Debug APK
         run: |
-          cd src_project/MontajPro_Android
-          if ! gradle assembleDebug; then
-            echo "=== build.gradle.kts ==="
-            cat build.gradle.kts || true
-            echo "=== app/build.gradle.kts ==="
-            head -n 60 app/build.gradle.kts || true
-            echo "=== internal workflow ==="
-            cat .github/workflows/* || true
-            exit 1
-          fi
+          cd montaj_v1
+          gradle --no-daemon assembleDebug
 
       - name: Upload APK
         uses: actions/upload-artifact@v7
         with:
-          name: MontajPro-APK
-          path: "**/build/outputs/apk/**/*.apk"
+          name: MontajPro-v1-APK
+          path: montaj_v1/app/build/outputs/apk/debug/*.apk
