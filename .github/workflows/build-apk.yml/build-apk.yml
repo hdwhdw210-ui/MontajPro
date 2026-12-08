@@ -33,3 +33,4 @@ jobs:
         with:
           name: MontajPro-APK
           path: MontajPro_Android/app/build/outputs/apk/debug/app-debug.apk
+          # trigger build
